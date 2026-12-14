@@ -1,6 +1,8 @@
 """Universal MuMu emulator logcat + HTTP/HTTPS/WebSocket capture CLI."""
 import argparse
+import atexit
 import collections
+import ctypes
 import hashlib
 import json
 import os
@@ -11,6 +13,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -176,10 +179,54 @@ def set_proxy(adb: str, serial: str, host_ip: str, port: int) -> None:
 
 def reset_proxy(adb: str, serial: str) -> None:
     try:
-        _run_quiet([adb, "-s", serial, "shell", "settings", "put", "global", "http_proxy", ":0"], timeout=5)
-        _run_quiet([adb, "-s", serial, "shell", "settings", "delete", "global", "http_proxy"], timeout=5)
+        _run_quiet(
+            [
+                adb,
+                "-s",
+                serial,
+                "shell",
+                "settings put global http_proxy :0; "
+                "settings delete global http_proxy; "
+                "settings delete global global_http_proxy_host; "
+                "settings delete global global_http_proxy_port; "
+                "settings delete global global_http_proxy_exclusion_list",
+            ],
+            timeout=4,
+        )
     except Exception:
         pass
+
+
+def _install_win_ctrl_handler(on_close, on_interrupt):
+    """Register a Windows console control handler so closing the window resets the proxy."""
+    if os.name != "nt":
+        return lambda: None
+    try:
+        handler_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+        kernel32 = ctypes.windll.kernel32
+
+        @handler_type
+        def _handler(ctrl_type: int) -> bool:
+            if ctrl_type in (0, 1):  # CTRL_C_EVENT, CTRL_BREAK_EVENT
+                on_interrupt()
+                return True
+            if ctrl_type in (2, 5, 6):  # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+                on_close()
+                return False
+            return False
+
+        if not kernel32.SetConsoleCtrlHandler(_handler, True):
+            return lambda: None
+    except Exception:
+        return lambda: None
+
+    def _uninstall() -> None:
+        try:
+            kernel32.SetConsoleCtrlHandler(_handler, False)
+        except Exception:
+            pass
+
+    return _uninstall
 
 
 def ensure_mitm_cert() -> Path:
@@ -388,11 +435,10 @@ def cmd_capture(args) -> int:
     }
     (session_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    stop_requested = False
+    stop_event = threading.Event()
 
     def _on_signal(_sig, _frame):
-        nonlocal stop_requested
-        stop_requested = True
+        stop_event.set()
 
     for sig in (signal.SIGINT, signal.SIGTERM, *((signal.SIGBREAK,) if hasattr(signal, "SIGBREAK") else ())):
         signal.signal(sig, _on_signal)
@@ -402,6 +448,42 @@ def cmd_capture(args) -> int:
     log_fh = None
     proxy_set = False
     current_pid = ""
+    cleanup_lock = threading.Lock()
+    cleaned_up = False
+
+    def cleanup() -> None:
+        nonlocal cleaned_up
+        with cleanup_lock:
+            if cleaned_up:
+                return
+            cleaned_up = True
+            stop_event.set()
+            try:
+                print("\n正在停止录制并还原模拟器代理...")
+            except Exception:
+                pass
+            if proxy_set:
+                reset_proxy(adb, serial)
+            for proc in (log_proc, mitm_proc):
+                if proc and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+            try:
+                summary = write_summary(session_dir)
+                print(f"已保存汇总: {summary}")
+            except Exception:
+                pass
+
+    atexit.register(cleanup)
+    uninstall_ctrl = _install_win_ctrl_handler(on_close=cleanup, on_interrupt=stop_event.set)
 
     try:
         if not args.no_proxy:
@@ -432,7 +514,7 @@ def cmd_capture(args) -> int:
         print("现在请在模拟器里操作目标 App；完成后按 Ctrl+C 停止并自动还原代理。")
 
         started = time.monotonic()
-        while not stop_requested:
+        while not stop_event.is_set():
             if not args.no_logcat and log_fh is not None:
                 want_pid = _pid_of(adb, serial, package) if package != "all" else ""
                 need_start = log_proc is None or log_proc.poll() is not None or (package != "all" and want_pid and want_pid != current_pid)
@@ -452,22 +534,12 @@ def cmd_capture(args) -> int:
             log_cnt = _count_lines(session_dir / "logcat.log")
             sys.stdout.write(f"\r[已录制 {elapsed:03d}s] HTTP: {net_cnt} | WS: {ws_cnt} | Logcat: {log_cnt}   ")
             sys.stdout.flush()
-            time.sleep(1.5)
+            if not stop_event.is_set():
+                time.sleep(1.5)
     finally:
-        print("\n正在停止录制并还原模拟器代理...")
-        if proxy_set:
-            reset_proxy(adb, serial)
-        for proc in (log_proc, mitm_proc):
-            if proc and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        if log_fh is not None:
-            log_fh.close()
-        summary = write_summary(session_dir)
-        print(f"已保存汇总: {summary}")
+        cleanup()
+        atexit.unregister(cleanup)
+        uninstall_ctrl()
     return 0
 
 

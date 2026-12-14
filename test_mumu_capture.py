@@ -97,6 +97,52 @@ class CaptureTests(unittest.TestCase):
                     mumu_capture.cmd_capture(args)
                 reset_mock.assert_called_once_with("adb.exe", "127.0.0.1:16384")
 
+    def test_reset_proxy_clears_all_proxy_keys_in_single_shell_call(self):
+        with patch.object(mumu_capture, "_run_quiet") as run_mock:
+            mumu_capture.reset_proxy("adb.exe", "127.0.0.1:16416")
+            run_mock.assert_called_once()
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(cmd[:4], ["adb.exe", "-s", "127.0.0.1:16416", "shell"])
+            shell_arg = cmd[4]
+            for expected in (
+                "http_proxy :0",
+                "delete global http_proxy",
+                "global_http_proxy_host",
+                "global_http_proxy_port",
+                "global_http_proxy_exclusion_list",
+            ):
+                self.assertIn(expected, shell_arg)
+
+    def test_capture_resets_proxy_once_on_win_close_event(self):
+        with tempfile.TemporaryDirectory() as td:
+            args = mumu_capture.build_parser().parse_args(
+                ["capture", "--package", "com.demo.app", "--out-dir", td, "--no-logcat", "--proxy-host", "192.168.1.10"]
+            )
+            fake_proc = SimpleNamespace(poll=lambda: None, terminate=lambda: None, wait=lambda timeout=None: 0, stderr=None)
+            captured_callbacks = {}
+            uninstall_calls = []
+
+            def fake_install_handler(on_close, on_interrupt):
+                captured_callbacks["on_close"] = on_close
+                captured_callbacks["on_interrupt"] = on_interrupt
+                return lambda: uninstall_calls.append(True)
+
+            with (
+                patch.object(mumu_capture, "find_adb", return_value="adb.exe"),
+                patch.object(mumu_capture, "discover_devices", return_value=["127.0.0.1:16384"]),
+                patch.object(mumu_capture, "_mitmdump_path", return_value="mitmdump.exe"),
+                patch.object(mumu_capture.subprocess, "Popen", return_value=fake_proc),
+                patch.object(mumu_capture, "_wait_port", return_value=True),
+                patch.object(mumu_capture, "set_proxy"),
+                patch.object(mumu_capture, "reset_proxy") as reset_mock,
+                patch.object(mumu_capture, "_install_win_ctrl_handler", side_effect=fake_install_handler),
+                patch.object(mumu_capture.time, "sleep", side_effect=lambda _s: captured_callbacks["on_close"]()),
+            ):
+                rc = mumu_capture.cmd_capture(args)
+                self.assertEqual(rc, 0)
+                reset_mock.assert_called_once_with("adb.exe", "127.0.0.1:16384")
+                self.assertEqual(len(uninstall_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

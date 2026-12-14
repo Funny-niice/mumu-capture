@@ -20,9 +20,9 @@ python -m venv .venv
    - 若提示只读，会在模拟器 `/sdcard/Download/mitmproxy-ca-cert.cer` 放好证书，在模拟器「设置 -> 安全 -> 从存储设备安装」点一下即可。
 2. **开始抓包与日志**：双击 [开始抓包.cmd](开始抓包.cmd)
    - 自动识别当前 MuMu 设备与前台 App 包名（直接回车即使用前台 App）；
-   - 在模拟器里操作你要抓取的功能，完成后按 `Ctrl+C` 停止；
-   - 工具会自动清除模拟器代理并生成 `captures/<时间>-<包名>-<标签>/summary.md`。
-3. **异常断电兜底**：如果直接强关窗口导致模拟器没网，双击 [还原模拟器代理.cmd](还原模拟器代理.cmd) 即可立即恢复。
+   - 在模拟器里操作你要抓取的功能，完成后按 `Ctrl+C` **或直接点击窗口右上角 `×` 关闭窗口**；
+   - 工具会自动停止 `mitmdump` / `logcat` 监听、彻底清除模拟器代理（`http_proxy` 及 `global_http_proxy_*`）并生成 `captures/<时间>-<包名>-<标签>/summary.md`。
+3. **异常断电/强杀兜底**：仅在任务管理器强杀进程、断电或模拟器卡顿导致 5 秒清理超时时，双击 [还原模拟器代理.cmd](还原模拟器代理.cmd) 即可立即恢复。
 
 ## 命令行用法
 
@@ -35,4 +35,10 @@ python -m venv .venv
 
 # 指定包名与域名过滤
 .\.venv\Scripts\python.exe mumu_capture.py capture --package com.example.game --host-filter api.example.com --label login
+```
+
+## 运行测试
+
+```powershell
+python -m unittest -v
 ```
