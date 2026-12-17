@@ -248,6 +248,29 @@ def openssl_subject_hash_old(pem_bytes: bytes) -> str:
     return f"{val:08x}"
 
 
+def sync_apex_cacerts(adb: str, serial: str, cert_hash: str = "") -> bool:
+    """Bind-mount system cacerts onto Android 14+ APEX Conscrypt cacerts in init and zygote namespaces."""
+    try:
+        if not cert_hash:
+            cert_hash = openssl_subject_hash_old(ensure_mitm_cert().read_bytes())
+        _run_quiet([adb, "-s", serial, "root"], timeout=5)
+        shell_cmd = (
+            "if [ ! -d /apex/com.android.conscrypt/cacerts ]; then echo NO_APEX; exit 0; fi; "
+            f"if [ -f /apex/com.android.conscrypt/cacerts/{cert_hash}.0 ]; then echo ALREADY_SYNCED; exit 0; fi; "
+            f"if [ ! -f /system/etc/security/cacerts/{cert_hash}.0 ]; then echo NO_SYS_CERT; exit 0; fi; "
+            "mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts; "
+            "for pid in $(pidof zygote zygote64); do "
+            "nsenter --mount=/proc/$pid/ns/mnt -- mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true; "
+            "done; "
+            f"[ -f /apex/com.android.conscrypt/cacerts/{cert_hash}.0 ] && echo SYNCED"
+        )
+        res = _run_quiet([adb, "-s", serial, "shell", shell_cmd], timeout=8)
+        out = res.stdout or ""
+        return "ALREADY_SYNCED" in out or "SYNCED" in out
+    except Exception:
+        return False
+
+
 def cmd_devices(args) -> int:
     adb = find_adb()
     print(f"ADB: {adb}")
@@ -282,7 +305,10 @@ def cmd_install_cert(args) -> int:
     push_res = _run_quiet([adb, "-s", serial, "push", str(pem), system_target], timeout=10)
     if push_res.returncode == 0:
         _run_quiet([adb, "-s", serial, "shell", "chmod", "644", system_target], timeout=5)
+        _run_quiet([adb, "-s", serial, "shell", "chcon", "u:object_r:system_security_cacerts_file:s0", system_target], timeout=5)
         print(f"已成功安装为系统级 Root 证书: {system_target}")
+        if sync_apex_cacerts(adb, serial, cert_hash):
+            print("已同步 Android 14+ APEX 系统证书目录（若目标 App 已在运行，请重启该 App 生效）。")
         return 0
 
     print("未能直接写入 /system（常见于未开启 Root 或只读系统分区），已改为推送到下载目录。")
@@ -502,6 +528,7 @@ def cmd_capture(args) -> int:
             if not _wait_port(args.port, timeout=12.0):
                 err = mitm_proc.stderr.read().decode("utf-8", "replace") if mitm_proc.stderr else ""
                 raise RuntimeError(f"mitmdump 未能在端口 {args.port} 启动: {err[:300]}")
+            sync_apex_cacerts(adb, serial)
             set_proxy(adb, serial, meta["proxyHost"], args.port)
             proxy_set = True
 

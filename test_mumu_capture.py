@@ -143,6 +143,21 @@ class CaptureTests(unittest.TestCase):
                 reset_mock.assert_called_once_with("adb.exe", "127.0.0.1:16384")
                 self.assertEqual(len(uninstall_calls), 1)
 
+    def test_sync_apex_cacerts_bind_mounts_for_android14_plus(self):
+        with patch.object(
+            mumu_capture,
+            "_run_quiet",
+            return_value=SimpleNamespace(returncode=0, stdout="SYNCED\n", stderr=""),
+        ) as run_mock:
+            ok = mumu_capture.sync_apex_cacerts("adb.exe", "127.0.0.1:16416", "c8750f0d")
+            self.assertTrue(ok)
+            shell_call = run_mock.call_args_list[-1].args[0]
+            self.assertEqual(shell_call[:4], ["adb.exe", "-s", "127.0.0.1:16416", "shell"])
+            script = shell_call[4]
+            self.assertIn("/apex/com.android.conscrypt/cacerts", script)
+            self.assertIn("mount --bind", script)
+            self.assertIn("nsenter --mount=/proc/$pid/ns/mnt", script)
+
 
 if __name__ == "__main__":
     unittest.main()
